@@ -1,0 +1,6 @@
+[Match]
+Name=vcan0
+
+[Network]
+LinkLocalAddressing=no
+IPv6AcceptRA=no

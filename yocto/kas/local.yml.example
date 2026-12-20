@@ -1,0 +1,12 @@
+# Copy to yocto/kas/local.yml (ignored by git) and adjust, then build with
+#   kas build yocto/kas/pi4-cluster.yml:yocto/kas/local.yml
+header:
+  version: 14
+
+local_conf_header:
+  my-access: |
+    # Public key(s) allowed to log in as root over SSH. Public key only (.pub).
+    CLUSTER_SSH_AUTHORIZED_KEYS_FILE = "/home/me/.ssh/id_ed25519.pub"
+    # Optional console password, as a hash only (never the password itself):
+    #   openssl passwd -6
+    #CLUSTER_ROOT_PASSWORD_HASH = "$6$...."

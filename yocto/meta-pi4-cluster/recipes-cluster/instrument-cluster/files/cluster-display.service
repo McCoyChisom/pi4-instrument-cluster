@@ -1,0 +1,39 @@
+[Unit]
+Description=Instrument-cluster display (Qt/QML on EGLFS/KMS)
+After=systemd-user-sessions.service cluster-core.service getty@tty1.service
+# The cluster owns the screen: no text login on the HDMI console behind it.
+# (Log in over SSH or the serial console instead.)
+Conflicts=getty@tty1.service
+
+[Service]
+EnvironmentFile=/etc/default/pi4-cluster
+Environment=QT_QPA_PLATFORM=eglfs
+Environment=QT_QPA_EGLFS_INTEGRATION=eglfs_kms
+Environment=QT_QPA_EGLFS_ALWAYS_SET_MODE=1
+Environment=XDG_RUNTIME_DIR=/run/cluster-display
+# QML and fontconfig caches
+Environment=XDG_CACHE_HOME=/var/cache/cluster-display
+ExecStart=/usr/bin/cluster-display --can ${CLUSTER_CAN_IF} --fullscreen
+User=cluster-display
+Group=cluster-display
+SupplementaryGroups=video render input
+RuntimeDirectory=cluster-display
+RuntimeDirectoryMode=0700
+CacheDirectory=cluster-display
+Restart=always
+RestartSec=2s
+SyslogIdentifier=cluster-display
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_CAN AF_UNIX AF_NETLINK
+LockPersonality=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

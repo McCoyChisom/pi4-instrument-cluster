@@ -1,0 +1,72 @@
+# kas build configuration for the Pi 4 instrument-cluster image.
+#
+#   kas build yocto/kas/pi4-cluster.yml
+#
+# With your SSH public key (recommended; see local.yml.example):
+#   kas build yocto/kas/pi4-cluster.yml:yocto/kas/local.yml
+#
+# Every layer is pinned to an exact commit (see docs/yocto-image.md,
+# "Selected revisions"). Yocto 6.0 "wrynose" is the current Yocto LTS
+# (6.0.4 point release); Qt 6.12 is the current Qt LTS series (6.12.0).
+header:
+  version: 14
+
+machine: raspberrypi4-64
+distro: pi4-cluster
+target: pi4-cluster-image
+
+repos:
+  pi4-instrument-cluster:
+    # This repository: provides meta-pi4-cluster and the application sources.
+    layers:
+      yocto/meta-pi4-cluster:
+
+  bitbake:
+    url: https://git.openembedded.org/bitbake
+    commit: 51fd94a67fa17650a9ff623492005972bbc7d26f   # tag yocto-6.0.4
+    layers:
+      .: disabled
+
+  openembedded-core:
+    url: https://git.openembedded.org/openembedded-core
+    commit: 0f03c732a0a2d0506b41b1abe60b3f368b2300dc   # tag yocto-6.0.4
+    layers:
+      meta:
+
+  meta-yocto:
+    url: https://git.yoctoproject.org/meta-yocto
+    commit: 7c25b11156553145fa6b241a2d4f65d94438f804   # tag yocto-6.0.4
+    layers:
+      meta-poky:
+
+  meta-openembedded:
+    url: https://git.openembedded.org/meta-openembedded
+    commit: c0fcd7cca3760ef24e087ac4a31b8f357cb204da   # branch wrynose
+    layers:
+      meta-oe:
+      meta-python:
+
+  meta-raspberrypi:
+    url: https://git.yoctoproject.org/meta-raspberrypi
+    commit: 919588393f41b48cb6c5d832aa35e58a19b6762d   # branch wrynose
+    layers:
+      .:
+
+  meta-qt6:
+    url: https://code.qt.io/yocto/meta-qt6.git
+    commit: 30756ca3c2d6e97554d68b283d994581b40602de   # tag v6.12.0
+    layers:
+      .:
+
+local_conf_header:
+  pi4-cluster: |
+    # Keep the build smaller: delete each recipe's work directory once it is done.
+    INHERIT += "rm_work"
+    # Stop cleanly before the disk fills up.
+    BB_DISKMON_DIRS = "STOPTASKS,${TMPDIR},2G,100K STOPTASKS,${DL_DIR},2G,100K STOPTASKS,${SSTATE_DIR},2G,100K HALT,${TMPDIR},500M,10K"
+    # Shallow clones for large git sources (Linux kernel, Qt).
+    BB_GIT_SHALLOW = "1"
+    BB_GENERATE_SHALLOW_TARBALLS = "1"
+    # Serial console on GPIO14 (TX) / GPIO15 (RX). 3.3 V TTL levels only:
+    # use a 3.3 V USB-serial adapter, never RS-232 or 5 V.
+    ENABLE_UART = "1"

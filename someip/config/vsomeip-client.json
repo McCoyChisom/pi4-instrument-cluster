@@ -1,0 +1,21 @@
+{
+    "unicast": "127.0.0.1",
+    "netmask": "255.255.255.0",
+    "logging": {
+        "level": "warning",
+        "console": "true",
+        "file": { "enable": "false", "path": "/var/log/vsomeip-client.log" },
+        "dlt": "false"
+    },
+    "applications": [
+        { "name": "cluster-someip-client", "id": "0x6102" }
+    ],
+    "routing": "cluster-someip",
+    "network": "cluster",
+    "service-discovery": {
+        "enable": "true",
+        "multicast": "224.244.224.245",
+        "port": "30490",
+        "protocol": "udp"
+    }
+}

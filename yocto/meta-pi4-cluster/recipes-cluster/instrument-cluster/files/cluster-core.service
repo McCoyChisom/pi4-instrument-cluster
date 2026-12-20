@@ -1,0 +1,48 @@
+[Unit]
+Description=Instrument-cluster core (inputs, state machine, CAN RX/TX)
+Wants=systemd-networkd.service
+After=systemd-networkd.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+EnvironmentFile=/etc/default/pi4-cluster
+# Mock inputs only: no GPIO backend exists until the stalk hardware and a
+# protected input interface are confirmed. Bench input commands go to the FIFO,
+# e.g.  echo "turn_left=1" > /run/cluster/mock-input
+ExecStart=/usr/bin/cluster-core --can ${CLUSTER_CAN_IF} --input mock \
+    --mock-fifo /run/cluster/mock-input --diag-socket /run/cluster/core.sock
+User=cluster
+Group=cluster
+RuntimeDirectory=cluster
+RuntimeDirectoryMode=0770
+RuntimeDirectoryPreserve=yes
+UMask=0007
+# The core pings the watchdog from its 5 ms loop; a hang is restarted.
+WatchdogSec=2s
+Restart=always
+RestartSec=1s
+SyslogIdentifier=cluster-core
+
+# Hardening: plain socket I/O only.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_CAN AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

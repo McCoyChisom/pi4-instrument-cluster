@@ -1,0 +1,21 @@
+[Unit]
+Description=Bench ECU simulator on the virtual CAN bus (vcan0 only)
+After=cluster-core.service
+
+[Service]
+# Hard-wired to vcan0: the simulator must never transmit on a physical bus.
+ExecStart=/usr/bin/ecu-sim --can vcan0 --sweep
+DynamicUser=yes
+Restart=on-failure
+RestartSec=2s
+SyslogIdentifier=cluster-ecu-sim
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_CAN AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

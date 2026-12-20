@@ -1,0 +1,157 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Selected vsomeip revision (see README "Selected versions").
+  VSOMEIP_TAG: 3.7.6
+  VSOMEIP_COMMIT: 4187431d2815bd351845a09d01aa85b2a3163cab
+  QT_PACKAGES: >-
+    qt6-base-dev qt6-base-dev-tools qt6-declarative-dev libgl-dev
+    qml6-module-qtquick qml6-module-qtquick-window qml6-module-qtquick-shapes
+    qml6-module-qtquick-layouts qml6-module-qtqml-workerscript qml6-module-qttest
+
+jobs:
+  build-test:
+    name: C core build + GoogleTest unit tests (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cc: gcc
+            cxx: g++
+          - cc: clang
+            cxx: clang++
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=${{ matrix.cc }}
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DCLUSTER_BUILD_DISPLAY=OFF -DCLUSTER_BUILD_SOMEIP=OFF
+      - name: Build
+        run: cmake --build build
+      - name: Unit tests
+        run: ctest --test-dir build -L unit --output-on-failure
+
+  sanitizers:
+    name: Unit tests with ASan + UBSan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build
+      - run: >
+          cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
+          -DCMAKE_BUILD_TYPE=Debug -DCLUSTER_SANITIZE=ON -DCLUSTER_BUILD_DISPLAY=OFF -DCLUSTER_BUILD_SOMEIP=OFF
+      - run: cmake --build build
+      - run: ctest --test-dir build -L unit --output-on-failure
+
+  static-analysis:
+    name: cppcheck + clang-tidy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build cppcheck clang-tidy
+      - name: cppcheck (C production code)
+        run: >
+          cppcheck --enable=warning,style,performance,portability --std=c11
+          --error-exitcode=1 --suppress=missingIncludeSystem -q
+          -I core/include -I litedisplay/include core/src core/app tools litedisplay/src litedisplay/app
+      - name: cppcheck (C++ SOME/IP service and display)
+        run: |
+          cppcheck --enable=warning,style,performance,portability --std=c++17 --language=c++ \
+            --error-exitcode=1 --suppress=missingIncludeSystem --suppress=missingInclude -q \
+            -I someip/src -I core/include someip/src
+          cppcheck --enable=warning,style,performance,portability --std=c++17 --language=c++ \
+            --error-exitcode=1 --suppress=missingIncludeSystem --suppress=missingInclude -q \
+            --library=qt -I display/src -I core/include display/src
+      - name: clang-tidy (C)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCLUSTER_BUILD_DISPLAY=OFF -DCLUSTER_BUILD_SOMEIP=OFF \
+            -DCLUSTER_BUILD_TESTS=OFF
+          clang-tidy -p build -quiet core/src/*.c core/app/*.c tools/*.c \
+            litedisplay/src/lite_model.c litedisplay/src/lite_render.c litedisplay/src/lite_screen_none.c \
+            litedisplay/app/*.c
+
+  display:
+    name: Qt/QML display (model tests + offscreen render)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build g++ $QT_PACKAGES
+      - run: cmake -S . -B build -G Ninja -DCLUSTER_BUILD_DISPLAY=ON -DCLUSTER_BUILD_SOMEIP=OFF
+      - run: cmake --build build
+      - name: Display tests (QT_QPA_PLATFORM=offscreen, no display hardware)
+        run: ctest --test-dir build -L display --output-on-failure
+      - name: Keep the rendered screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: display-screenshots
+          path: build/display-screenshots/*.png
+          if-no-files-found: warn
+
+  someip:
+    name: vsomeip service (payload tests + service test)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: >
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          cmake ninja-build g++ git libboost-system-dev libboost-thread-dev libboost-filesystem-dev
+      - name: Cache vsomeip
+        id: vsomeip-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/vsomeip
+          key: vsomeip-${{ env.VSOMEIP_TAG }}-${{ env.VSOMEIP_COMMIT }}-ubuntu-24.04
+      - name: Build vsomeip ${{ env.VSOMEIP_TAG }} from source
+        if: steps.vsomeip-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$VSOMEIP_TAG" https://github.com/COVESA/vsomeip.git "$RUNNER_TEMP/vsomeip"
+          test "$(git -C "$RUNNER_TEMP/vsomeip" rev-parse HEAD)" = "$VSOMEIP_COMMIT"
+          cmake -S "$RUNNER_TEMP/vsomeip" -B "$RUNNER_TEMP/vsomeip/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/vsomeip \
+            -DENABLE_SIGNAL_HANDLING=1 -DBUILD_TESTS=OFF
+          cmake --build "$RUNNER_TEMP/vsomeip/build"
+          sudo cmake --install "$RUNNER_TEMP/vsomeip/build"
+      - run: >
+          cmake -S . -B build -G Ninja -DCLUSTER_BUILD_DISPLAY=OFF -DCLUSTER_BUILD_SOMEIP=ON
+          -DCMAKE_PREFIX_PATH=/opt/vsomeip
+      - run: cmake --build build
+      - name: SOME/IP tests (local host only, no CAN)
+        env:
+          LD_LIBRARY_PATH: /opt/vsomeip/lib
+        run: ctest --test-dir build -L someip --output-on-failure
+
+  vcan-integration:
+    name: vcan multi-process integration (core, ECU sim, display)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: >
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          cmake ninja-build g++ can-utils iproute2 $QT_PACKAGES
+      - name: Load vcan
+        run: |
+          if ! sudo modprobe vcan; then
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe vcan
+          fi
+          sudo scripts/setup-vcan.sh vcan0
+      - run: cmake -S . -B build -G Ninja -DCLUSTER_BUILD_DISPLAY=ON -DCLUSTER_BUILD_SOMEIP=OFF
+      - run: cmake --build build
+      - name: Integration test (root, so the link down/up case runs too; display runs offscreen)
+        run: sudo tests/integration/vcan_integration.sh "$PWD/build" vcan0
+      - name: POSIX-shell version of the same checks, as run on QNX (dash, no display)
+        run: sudo dash tests/integration/vcan_check_posix.sh "$PWD/build" vcan0

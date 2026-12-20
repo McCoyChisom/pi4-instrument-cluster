@@ -1,0 +1,5 @@
+# Virtual CAN bus for bench work: cluster-core, cluster-display and the ECU
+# simulator talk over it. No physical CAN interface is configured.
+[NetDev]
+Name=vcan0
+Kind=vcan

@@ -1,0 +1,63 @@
+# Optional overlay for build machines behind a restrictive network policy
+# (used for the cloud build of this image):
+#
+#   kas build yocto/kas/pi4-cluster.yml:yocto/kas/restricted-network.yml
+#
+# - Layers and Qt come from their official GitHub mirrors instead of
+#   git.openembedded.org, git.yoctoproject.org and code.qt.io (same commits).
+# - Source archives come from the Yocto Project source mirror first
+#   (downloads.yoctoproject.org) instead of dozens of upstream sites.
+# - Prebuilt native tools are reused from the Yocto Project sstate mirror.
+# - The Raspberry Pi boot firmware is fetched with git (same commit).
+header:
+  version: 14
+
+repos:
+  bitbake:
+    url: https://github.com/openembedded/bitbake
+  openembedded-core:
+    url: https://github.com/openembedded/openembedded-core
+  meta-yocto:
+    url: https://github.com/yoctoproject/meta-yocto
+  meta-openembedded:
+    url: https://github.com/openembedded/meta-openembedded
+  meta-raspberrypi:
+    url: https://github.com/agherzan/meta-raspberrypi
+  meta-qt6:
+    url: https://github.com/YoeDistro/meta-qt6
+
+local_conf_header:
+  restricted-network: |
+    # Qt's own GitHub mirrors (github.com/qt/<module>) carry the same commits.
+    QT_GIT = "git://github.com"
+    QT_GIT_PROTOCOL = "https"
+    QT_MODULE_REPO = "${QT_MODULE}.git"
+    # glibc and binutils come from sourceware.org, which may be blocked:
+    # take the same commits from their long-standing GitHub mirrors (git
+    # commit hashes pin the content, so a mirror can't change it).
+    # GitHub itself is fetched directly (fast, shallow). Everything else is
+    # tried on the Yocto Project source mirror first, then upstream.
+    PREMIRRORS:prepend = " \
+        git://sourceware.org/git/glibc.git          git://github.com/bminor/glibc.git;protocol=https \
+        git://sourceware.org/git/binutils-gdb.git   git://github.com/bminor/binutils-gdb.git;protocol=https \
+        git://(?!github\.com).*/.*     https://downloads.yoctoproject.org/mirror/sources/ \
+        gitsm://(?!github\.com).*/.*   https://downloads.yoctoproject.org/mirror/sources/ \
+        ftp://.*/.*     https://downloads.yoctoproject.org/mirror/sources/ \
+        http://.*/.*    https://downloads.yoctoproject.org/mirror/sources/ \
+        https://(?!github\.com|raw\.githubusercontent\.com|files\.pythonhosted\.org).*/.*  https://downloads.yoctoproject.org/mirror/sources/ \
+    "
+    # Plain HTTP may be refused: fetch the uninative shim and any http:// or
+    # ftp:// source that is not on the mirror over HTTPS from the same host.
+    UNINATIVE_URL = "https://downloads.yoctoproject.org/releases/uninative/${UNINATIVE_VERSION}/"
+    MIRRORS:append = " \
+        http://.*/.*    https://HOST/PATH \
+        ftp://.*/.*     https://HOST/PATH \
+    "
+    # Reuse prebuilt sstate (mostly native tools) published for this release
+    # when the task hashes match exactly.
+    SSTATE_MIRRORS ?= "file://.* https://sstate.yoctoproject.org/all/PATH;downloadfilename=PATH"
+    # The Raspberry Pi firmware normally comes as a GitHub API tarball; fetch
+    # the same commit with git instead (shallow, see BB_GIT_SHALLOW).
+    RPIFW_SRC_URI:pn-rpi-bootfiles = "git://github.com/raspberrypi/firmware.git;protocol=https;branch=master;nobranch=1;destsuffix=raspberrypi-firmware-${SHORTREV}"
+    # www.yoctoproject.org may be unreachable as well.
+    CONNECTIVITY_CHECK_URIS = "https://raw.githubusercontent.com/agherzan/meta-raspberrypi/wrynose/README.md"

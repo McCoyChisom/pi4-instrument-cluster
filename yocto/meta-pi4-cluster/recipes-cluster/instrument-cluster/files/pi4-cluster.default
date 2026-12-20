@@ -1,0 +1,9 @@
+# Settings shared by cluster-core and cluster-display.
+#
+# CAN interface carrying ECU_POWERTRAIN (0x0C0) and the cluster messages
+# (0x310/0x311). vcan0 is the virtual bench bus created at boot.
+#
+# Change this to a physical interface (e.g. can0) only after the CAN adapter,
+# its driver and the bitrate are confirmed and a test on that bus has been
+# authorised. Never connect this prototype to a live vehicle bus.
+CLUSTER_CAN_IF=vcan0

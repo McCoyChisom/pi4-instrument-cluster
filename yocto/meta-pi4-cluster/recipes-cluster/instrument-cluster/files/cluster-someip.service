@@ -1,0 +1,28 @@
+[Unit]
+Description=Instrument-cluster SOME/IP diagnostics and configuration service (vsomeip)
+Wants=cluster-core.service
+After=cluster-core.service
+
+[Service]
+Environment=VSOMEIP_CONFIGURATION=/etc/cluster/vsomeip-cluster.json
+ExecStart=/usr/bin/cluster-someip --core-socket /run/cluster/core.sock
+User=cluster
+Group=cluster
+Restart=always
+RestartSec=2s
+SyslogIdentifier=cluster-someip
+
+# vsomeip keeps its local IPC sockets in /tmp, shared with local clients such
+# as cluster-someip-client, so /tmp is not private here.
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

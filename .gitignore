@@ -1,0 +1,13 @@
+build*/
+*.o
+*.a
+compile_commands.json
+.cache/
+yocto/kas/local.yml
+# Built SD-card images and their checksums: too big for git, rebuild or keep elsewhere
+*.wic
+*.wic.xz
+*.wic.bmap
+SHA256SUMS
+build/
+*.tar.gz
