@@ -1,0 +1,28 @@
+--- a/lib/can/sockcan.c
++++ b/lib/can/sockcan.c
+@@ -327,7 +327,7 @@
+         loopback_frame = m_copym(m, 0, M_COPYALL, M_NOWAIT);
+ 
+         // loopback is best effort if we drop it just add it to the counter and continue.
+-        if (loopback_frame != NULL) {
++        if (loopback_frame == NULL) {
+             CAN_LOG_ERR("Unable to copy loopback frame frame for %s. Loopback frame dropped.", dev->ifp->if_xname);
+             if_inc_counter(dev->ifp, IFCOUNTER_OERRORS, 1);
+         }
+@@ -340,12 +340,13 @@
+     }
+ 
+     if (loopback_frame != NULL) {
++        // The driver rejected the frame, so don't echo it as if it reached the bus.
+         if (err == 0) {
+             sockcan_deliver(dev, loopback_frame, pcb);
+-        } else {
+-            // The driver rejected the frame, so don't echo it as if it reached the bus.
+-            m_freem(loopback_frame);
+         }
++        // sockcan_deliver() queues its own copy for each socket, so the
++        // loopback copy is still ours to free on both paths.
++        m_freem(loopback_frame);
+     }
+ 
+     return err;

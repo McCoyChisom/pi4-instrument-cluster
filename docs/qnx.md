@@ -3,13 +3,21 @@
 **Status (2026-11-17): the cluster runs on the Pi 4 under QNX over real QNX
 SocketCAN, on the virtual CAN interface `vcan0`.** On 2026-11-16 QNX's
 SocketCAN developer published the part of the CAN module that was missing
-(socketcan commit `14933748`). With it, `vcan0` comes up on the Pi, and all 18
+(socketcan commit `14933748`). With it, `vcan0` comes up on the Pi, and all
 multi-process checks (core, ECU simulator, bus decoder, diagnostics socket,
-display) pass on `vcan0` as the normal user `qnxuser`. On the way, one bug
-showed up in QNX's module: reading from a CAN socket that is set not to wait
-still waits for the next frame. The cluster now asks first and reads only when
-a frame is there (see
-[The CAN module's non-blocking read](#the-can-modules-non-blocking-read)).
+display) pass on `vcan0`: 18 of 18 as the normal user `qnxuser`, and 21 of 21
+as root, which adds taking `vcan0` down and up. On the way, three faults
+showed up in QNX's module. The cluster works around two of them: reading from
+a CAN socket that is set not to wait still waits for the next frame (see
+[The CAN module's non-blocking read](#the-can-modules-non-blocking-read)),
+and programs already connected to `vcan0` aren't told when it goes down (see
+[The CAN module and a downed interface](#the-can-module-and-a-downed-interface)).
+The third, a leak that stopped every frame after about 6½ minutes, can only be
+fixed inside the module, so the bench uses a patched copy of QNX's module
+until QNX publishes a fixed one (see
+[The CAN module's loopback leak](#the-can-modules-loopback-leak)). With it,
+the whole bench ran on the TV over `vcan0` for about 15¾ minutes with frames
+arriving on time to the end.
 `vcan0` is a virtual bus inside the Pi: no CAN controller, transceiver or wire
 is involved.
 
@@ -354,6 +362,10 @@ prompt does nothing: it only stops a program running in that same window.
 The display draws on the screen attached to the Pi (the TV on HDMI), not in
 your SSH window. You start it from SSH, and the picture appears on the TV.
 
+If the TV says "no signal" although the Pi is running, move the cable to the
+Pi's other micro-HDMI port and restart the Pi (`sudo shutdown`, which restarts
+on QNX). The Pi only sets up HDMI while it starts (2026-11-17).
+
 ```sh
 # A first look without CAN: needles sweep up and down. Ctrl-C stops it.
 ./cluster-display-lite --demo sweep
@@ -389,10 +401,18 @@ This works since 2026-11-17, with socketcan commit `14933748` and the
 [The CAN module's non-blocking read](#the-can-modules-non-blocking-read)).
 `vcan0` is the default bus, so nothing needs `CAN_IF`.
 
+QNX's own `mods-can.so` stops every frame after about 6½ minutes of the bench
+(see [The CAN module's loopback leak](#the-can-modules-loopback-leak)). For
+anything longer than a short check, start the CAN stack from the folder with
+the patched module, `~/cluster/leakfix` (set up as described in that section):
+
 ```sh
 # A separate io-sock stack under /can, so the Pi's network and your SSH session
 # are untouched. Needs root once per boot (sudo on the quick start image).
 # It ends with "vcan0: flags=41<UP,RUNNING>" and "ready".
+sudo sh ~/cluster/can-stack.sh start ~/cluster/leakfix
+
+# The same with QNX's original module, from this folder
 sudo sh can-stack.sh start
 
 # 18 checks as qnxuser (12 if cluster-display-lite is not in the folder).
@@ -410,7 +430,13 @@ themselves. The first argument of `vcan_check_posix.sh` is the folder with the
 programs: `.` (this folder) or `~/cluster` (the same folder, spelled out).
 
 `sh can-stack.sh status` shows the CAN stack. `sudo sh can-stack.sh stop` stops
-only the CAN stack. A reboot also removes it.
+only the CAN stack. A reboot also removes it. `stop` may first print
+`ifconfig: SIOCIFDESTROY: Invalid argument`: QNX's driver won't delete
+`vcan0` by itself, but stopping the stack removes it anyway.
+
+`SOCK=/can netstat -m` shows how much packet memory the CAN stack holds. With
+the patched module the "current" numbers stay small (a few dozen) however long
+the bench runs.
 
 ## What the port changed
 
@@ -420,7 +446,10 @@ only the CAN stack. A reboot also removes it.
   with an extra `sa_len` field, which stays 0, as in QNX's own samples.
   Since 2026-11-17 it also asks with `poll()` before each read, because QNX's
   CAN module waits inside a read that should return at once (see
-  [The CAN module's non-blocking read](#the-can-modules-non-blocking-read)).
+  [The CAN module's non-blocking read](#the-can-modules-non-blocking-read)),
+  and it checks every 100 ms that the interface is still up, because QNX's
+  module doesn't report that to open sockets (see
+  [The CAN module and a downed interface](#the-can-module-and-a-downed-interface)).
 - `core/include/cluster/sock_compat.h`: `cl_socket()` and `cl_accept()` replace
   `SOCK_NONBLOCK`/`SOCK_CLOEXEC` in `socket()` and `accept4()`, falling back to
   `fcntl()` where a C library lacks them. The diagnostics server no longer
@@ -431,7 +460,10 @@ only the CAN stack. A reboot also removes it.
   Qt display, the SOME/IP service and the Linux-only integration tests. It
   builds `cluster-display-lite` with QNX's Screen library instead.
 - `cmake/qnx-aarch64le.cmake`: toolchain file for QNX SDP 8.0, aarch64.
-- `scripts/qnx/`: `can-stack.sh` (CAN stack and `vcan0`) and `run-bench.sh`
+- `scripts/qnx/`: `can-stack.sh` (CAN stack and `vcan0`; an optional folder
+  argument picks where `mods-can.so` comes from), `socketcan-leakfix/` (the fix
+  for QNX's leaking CAN module, see
+  [The CAN module's loopback leak](#the-can-modules-loopback-leak)) and `run-bench.sh`
   (which also starts `cluster-display-lite` when it is in the folder).
 - `litedisplay/`: `cluster-display-lite`, the display for QNX, in plain C
   (see [The display on QNX](#the-display-on-qnx-cluster-display-lite)).
@@ -517,8 +549,9 @@ These depend on QNX behaviour that could not be checked without the SDK:
   CAN sockets on `vcan0` (2026-11-17), the mock-input FIFO, the diagnostics
   socket and the UDP sockets of the simulated bus. Only starting the CAN stack
   needs root.
-- how the QNX `vcan` driver reports an interface going down (check 5). Still
-  open.
+- ~~how the QNX `vcan` driver reports an interface going down (check 5)~~
+  Answered on the Pi (2026-11-17): it doesn't, to sockets already open on it.
+  See [The CAN module and a downed interface](#the-can-module-and-a-downed-interface).
 - ~~whether `qnxuser`, logged in over SSH, may open a Screen window on the Pi's
   HDMI screen, and whether Screen's `RGBX8888` format puts red and blue where
   the display expects~~ Answered on the Pi: it may, and the colours are right
@@ -634,6 +667,138 @@ Found on the Pi on 2026-11-17, with socketcan commit `14933748`.
 - **For QNX:** returning "would block" (`EWOULDBLOCK`) before `sbwait()` when
   the socket is non-blocking would fix it in the module. The cluster's
   `poll()` does no harm then and can stay.
+
+## The CAN module and a downed interface
+
+Found on the Pi on 2026-11-17, in the root run of `vcan_check_posix.sh`.
+
+- **What the check does:** as root, the check takes `vcan0` down for half a
+  second (`ifconfig vcan0 down`, then `up`), as a stand-in for a CAN interface
+  that drops out. The core must notice ("link down"), show it, and come back by
+  itself ("link up"). The display must show the link loss and reconnect too.
+- **What happened on QNX:** 19 of the 21 checks passed. The two link checks
+  failed: neither the core nor the display noticed anything. The core's
+  statistics showed `link_losses=0` and `tx_fail=0`, so even its sends kept
+  succeeding while `vcan0` was down, and frames kept arriving.
+- **Why:** QNX's CAN module (commit `14933748`) looks at whether an interface
+  is up only when a program first connects to it (`bind()`), and when a
+  program that isn't tied to one interface sends. A program already connected
+  to `vcan0`, as every cluster program is, is never told that it went down,
+  and the `vcan` driver passes frames on whatever its state. Linux does tell
+  it: the program's next read or write fails with "Network is down"
+  (`ENETDOWN`), and that error is what the cluster has always listened for.
+- **The fix in the cluster:** `core/src/can_socketcan.c` now also asks the
+  system for the interface's flags (`SIOCGIFFLAGS`), at most every 100 ms
+  while reading and once when connecting. If the "up" flag is gone, it reports
+  "Network is down", exactly the error Linux would have given, so the rest of
+  the cluster handles it the way it already did: link down, a new connection
+  attempt every second, link up again once the interface is back. If a system
+  can't answer that question at all, the check switches itself off and the
+  cluster relies on the socket's own errors, as before.
+- **Effect:** on Linux, nothing changes in practice: Linux already reported
+  the error, and now two paths report the same thing. Tested on the Linux VM
+  on your PC with a real `vcan0` (user and network namespace, `dash`): 21 of
+  21 checks pass, 3 runs in a row, and the core logs one "link down: Network
+  is down" and one "link up". The Linux builds still pass all their tests
+  (gcc, clang, ASan + UBSan), and cppcheck and clang-tidy find nothing.
+- **Result on the Pi:** with the interface check, the root run passes 21 of
+  21 (2026-11-17). When `vcan0` goes down, the core logs "link down: Network
+  is down", goes to FAULT, connects again by itself once `vcan0` is back
+  ("link up") and returns through DEGRADED to RUN; the display shows the link
+  loss and reconnects. The core counted one link loss and held back 61 frames
+  while the link was down.
+- **For QNX:** checking `IFF_UP` in the module's send path for connected
+  sockets, and setting "Network is down" on those sockets when their
+  interface goes down, as Linux does, would fix it in the module.
+
+## The CAN module's loopback leak
+
+Found on the Pi on 2026-11-17, in the first long bench run over `vcan0`
+(`sh ~/cluster/run-bench.sh` with the cluster on the TV).
+
+- **What happened:** after about 6 to 7 minutes the TV showed "CLUSTER DATA
+  LOST", the decoder in the first window stopped printing, and the core no
+  longer answered `cluster-diag` ("no reply within 2 s"). Every program was
+  still running (`pidin ar`); none of them was getting anything done. The
+  short test runs before this (18/18 and 21/21) never ran long enough to see
+  it.
+- **What the CAN stack showed:** `SOCK=/can netstat -m` reported 86,338 packet
+  buffers (mbufs) in use, 43,407 of the stack's 43,349 16 KB buffers in use
+  (it was over its own limit), and 717 MB of the Pi's memory held by the CAN
+  stack. The system log (`sudo slog2info`) had the line "ERR Unable to copy
+  loopback frame frame for vcan0. Loopback frame dropped." over and over, many
+  times a second, up to the moment everything stopped.
+- **Why:** when a program sends a frame, QNX's CAN module (commit `14933748`,
+  `lib/can/sockcan.c`, `sockcan_input()`) makes a copy of it, the "loopback"
+  copy, so that the other programs on the same interface receive it. On
+  `vcan0` that copy is the only way a frame reaches anyone. The module gives
+  each receiving program its own copy of it (`sockcan_deliver()`), but never
+  frees the loopback copy itself. Freeing it was clearly intended: the same
+  function frees the copy when the driver refuses the frame, and the path for
+  frames from CAN hardware (`sockcan_output()`) frees its frame after
+  delivering it. So one copy is lost for every
+  frame sent, and on QNX each one holds a 16 KB buffer. The bench sends about
+  110 frames a second (the ECU's powertrain frame and the core's gauges every
+  20 ms, the lamps every 100 ms), so the 43,349 buffers ran out after about
+  six and a half minutes. From then on every send waits for memory that never
+  comes back. The prebuilt `mods-can.so` does the same: its machine code calls
+  `sockcan_deliver()` and returns without freeing the copy.
+- **The log line is a second bug:** the test before it is the wrong way round
+  (`if (loopback_frame != NULL)`), so the module reports a failed copy, and
+  adds one to the interface's output-error count, every time the copy works.
+- **Why the cluster can't work around it:** a program could switch loopback
+  off for its own frames (`CAN_RAW_LOOPBACK`), but on `vcan0` nobody would
+  then receive them. Restarting the CAN stack gives the memory back, but only
+  for another six and a half minutes.
+- **The fix:** two changes in `sockcan_input()`: free the loopback copy after
+  delivering it, and turn the test round so the message only appears when the
+  copy really fails. The source patch is
+  `scripts/qnx/socketcan-leakfix/sockcan-loopback-leak.patch`.
+- **Until QNX publishes a fixed module:** QNX's repository says the module
+  can't yet be built from source, so the same fix was made directly in the
+  prebuilt file: `mods-can-leakfix.so` (sha256 `4459172a…9c1f`), made from
+  the original by `scripts/qnx/socketcan-leakfix/patch_modscan.py` (it refuses
+  any other file). Six instruction words change: the false message is skipped,
+  and after `sockcan_deliver()` the copy goes to `m_freem()`, which frees it.
+  It sits in its own folder on the Pi, so QNX's original stays untouched. On
+  the laptop, from `~/qnxwork`:
+
+  ```sh
+  python3 pi4-instrument-cluster/scripts/qnx/socketcan-leakfix/patch_modscan.py socketcan/lib/can/nto/aarch64/dll.le/mods-can.so mods-can-leakfix.so
+  ssh qnxuser@qnxpi.local mkdir -p cluster/leakfix
+  scp mods-can-leakfix.so qnxuser@qnxpi.local:cluster/leakfix/mods-can.so
+  ```
+
+  Then on the Pi:
+
+  ```sh
+  cp ~/cluster/devs-can-vcan.so ~/cluster/leakfix/
+  sudo sh ~/cluster/can-stack.sh start ~/cluster/leakfix
+  ```
+
+  `sudo sh ~/cluster/can-stack.sh stop` and then `start` with no folder goes
+  back to QNX's original.
+- **Result on the Pi (2026-11-17):** with the patched module, the whole bench
+  (`sh ~/cluster/run-bench.sh`: core, ECU simulator, display on the TV and
+  decoder) ran for about 15¾ minutes over `vcan0`, more than twice as long as
+  before. The stalk commands sent from the other window during the run all
+  worked. The decoder's clock reached 941,760 ms, and the core's gauge frames
+  were still arriving every 20 ms, and its lamp frames every 100 ms, when the
+  bench was stopped with Ctrl-C. Afterwards `SOCK=/can netstat -in` counted
+  97,990 frames sent on `vcan0` (`Opkts`), more than twice the 43,349 that
+  filled the stack before, and 0 output errors (`Oerrs`; with QNX's original
+  module the false message added one for every frame). `SOCK=/can netstat -m`
+  showed 38 packet buffers and 15 of the 16 KB buffers in use shortly after
+  the start, and 5 and 4 at the end; with QNX's original module every one of
+  those frames would have kept a buffer. `Idrop` (49,661) counts frames the
+  stack offered to the ECU simulator, which only sends and never reads, so its
+  small receive queue stays full and further frames for it are dropped; the
+  decoder's message counters show no gaps.
+  The display drew 21,157 frames, 12.73 ms on average and 18.96 ms at worst,
+  well inside the 33 ms it has per frame. This is still virtual CAN only, and
+  the longest run so far is about 16 minutes.
+- **For QNX:** the two-line source change above, in the next published
+  `mods-can.so`. Once that exists, the patched copy is no longer needed.
 
 ## The simulated CAN bus over UDP
 
@@ -794,3 +959,8 @@ same 25 unit tests and 6 display checks pass too (without a window,
 | `cluster-dump --duration-ms 1000` and `vcan_check_posix.sh` on `vcan0`, before the `poll()` fix | same (2026-11-17) | **Hangs**: with nothing sending, a read on the non-blocking CAN socket waits for the next frame; Ctrl-C gives `receive error: Interrupted function call`. Cause: QNX's CAN module, see [The CAN module's non-blocking read](#the-can-modules-non-blocking-read). |
 | Linux builds and tests after the `poll()` fix | Cloud host: gcc, clang, gcc ASan + UBSan | **Pass**: gcc and ASan 113 registered, clang 109; all pass except the 2 vcan tests, which skip there (no vcan in the cloud kernel). The SocketCAN path itself can't run there. |
 | `sh vcan_check_posix.sh ~/cluster` on QNX over `vcan0`, with the `poll()` fix and `cluster-display-lite` running headless | Pi 4, QNX 8.0.0, real hardware, as `qnxuser` without root; programs rebuilt on the Ubuntu laptop with the SDK (2026-11-17) | **Pass**: 18/18. The core's log shows `can=vcan0`. The 12 bus checks: gauges carry the ECU data; core in RUN; diagnostics STATUS matches the bus; the turn_left stalk gives a blinking left telltale (lamp on 8 and off 7 frames in 1.2 s); hazard; ECU loss gives invalid gauges, timeout, the ecu_fault telltale and DEGRADED; frames with bad CRC, bad DLC and bad value rejected and counted by diagnostics COUNTERS; ECU recovery back to RUN. The 6 display checks: ECU speed/rpm/coolant shown, left indicator follows the core's blink, hazard, "--" and ECU fault on ECU loss, recovery, a whole 1280 x 480 snapshot. The display drew 13 frames, 9.14 ms average, 11.32 ms slowest, without a window. Interface down/up skipped (needs root). **Real QNX SocketCAN on the virtual `vcan0`**: no CAN controller, transceiver or wire involved. |
+| `sudo sh vcan_check_posix.sh ~/cluster` on QNX over `vcan0` (root run, adds interface down/up), before the interface check | Pi 4, QNX 8.0.0, real hardware, as root through `sudo` (2026-11-17) | **19/21**. All 18 checks of the run above pass again (display 9.01 ms average), and traffic resumes after the interface comes back. **Fail:** "link down/up not logged" and "display: link down/up not handled": `ifconfig vcan0 down` never reached the cluster's open sockets (core statistics `link_losses=0`, `tx_fail=0`). Cause: QNX's CAN module, see [The CAN module and a downed interface](#the-can-module-and-a-downed-interface). |
+| `vcan_check_posix.sh` with the interface check, on a real Linux `vcan0` | The Linux VM on your PC (Ubuntu 22.04, kernel 6.8, gcc 11.4 with `-Werror`, built by hand), user + network namespace as its root, `dash` (2026-11-17) | **Pass**: 21/21, 3 runs in a row. The core logs one "link down: Network is down" and one "link up". Linux SocketCAN, virtual `vcan0`. |
+| `sudo sh vcan_check_posix.sh ~/cluster` on QNX over `vcan0`, with the interface check | Pi 4, QNX 8.0.0, real hardware, as root through `sudo`; programs rebuilt on the Ubuntu laptop with the SDK (2026-11-17) | **Pass**: 21/21. The 18 checks above, plus: interface down/up gives "link down: Network is down" and "link up" in the core's log (mode RUN to FAULT, then DEGRADED and back to RUN); traffic resumes after the interface comes back; the display shows the CAN link loss and reconnects. Core statistics: `link_losses=1`, `tx_fail=61` (frames held back while the link was down). The display drew 18 frames, 8.60 ms average, 12.40 ms slowest, without a window. **Real QNX SocketCAN on the virtual `vcan0`**: no CAN controller, transceiver or wire involved. |
+| Whole bench on the TV over `vcan0` with QNX's original `mods-can.so`: `cluster-core`, `ecu-sim --sweep`, `cluster-display-lite` and `cluster-dump`, stalk lines from a second SSH session | Pi 4, QNX 8.0.0, real hardware, HDMI TV; `sh ~/cluster/run-bench.sh` as `qnxuser` over SSH (2026-11-17) | **Stops after about 6½ minutes, not our code.** The TV shows "CLUSTER DATA LOST", the decoder stops printing and the core no longer answers `cluster-diag`, while every program is still running. `SOCK=/can netstat -m`: 86,338 mbufs and 43,407 of 43,349 16 KB buffers in use, 717 MB held by the CAN stack. Cause: QNX's module never frees the loopback copy of each frame sent. See [The CAN module's loopback leak](#the-can-modules-loopback-leak). |
+| The same bench with the patched module (`mods-can-leakfix.so`, sha256 `4459172a…9c1f`) | Pi 4, QNX 8.0.0, real hardware, HDMI TV; CAN stack started with `sudo sh ~/cluster/can-stack.sh start ~/cluster/leakfix` (2026-11-17) | **Works**: about 15¾ minutes until stopped with Ctrl-C (decoder clock 941,760 ms), stalk commands worked, gauge frames every 20 ms and lamp frames every 100 ms to the end; `netstat -in`: 97,990 frames sent on `vcan0` (more than twice the 43,349 that filled the stack before), 0 output errors. `netstat -m`: 38 mbufs and 15 16 KB buffers in use shortly after the start, 5 and 4 at the end. The display drew 21,157 frames in its window, 12.73 ms average, 18.96 ms slowest. **Real QNX SocketCAN on the virtual `vcan0`**, with a patched copy of QNX's module; no CAN hardware. |

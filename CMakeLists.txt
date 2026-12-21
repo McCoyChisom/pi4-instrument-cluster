@@ -209,6 +209,18 @@ if(CLUSTER_BUILD_TESTS)
       COMMAND ${CLUSTER_POSIX_SH} ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/vcan_check_posix.sh
               $<TARGET_FILE_DIR:cluster-core> udp:29700)
     set_tests_properties(integration.udpbus_posix PROPERTIES LABELS "integration;udpbus" TIMEOUT 120)
+    # The CANoe CAPL test module's helpers and expectations, checked against the
+    # codec and the core logic (no CANoe needed). See tests/canoe/README.md.
+    add_test(NAME canoe.capl_helpers
+      COMMAND ${CLUSTER_POSIX_SH} ${CMAKE_CURRENT_SOURCE_DIR}/tests/canoe/check_capl_helpers.sh)
+    set_tests_properties(canoe.capl_helpers PROPERTIES LABELS "canoe" TIMEOUT 120
+      ENVIRONMENT "CC=${CMAKE_C_COMPILER}")
+    find_program(CLUSTER_PYTHON3 NAMES python3)
+    if(CLUSTER_PYTHON3)
+      add_test(NAME canoe.dbc COMMAND ${CLUSTER_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/tests/canoe/check_dbc.py)
+      set_tests_properties(canoe.dbc PROPERTIES LABELS "canoe" TIMEOUT 120 SKIP_RETURN_CODE 77
+        ENVIRONMENT "CC=${CMAKE_C_COMPILER}")
+    endif()
   endif()
 endif()
 

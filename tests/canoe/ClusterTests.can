@@ -1,0 +1,1137 @@
+/*@!Encoding:1252*/
+/*
+ * ClusterTests.can - CANoe CAPL test module for the Pi 4 bench instrument
+ * cluster (cluster-core).
+ *
+ * What it tests: cluster-core's CAN interface, as defined in
+ * docs/can-protocol.md. This test module plays the ECU. It sends
+ * ECU_POWERTRAIN (0x0C0) every 20 ms with a correct alive counter and
+ * CRC-8 SAE J1850, and on purpose it also sends bad frames. It checks what
+ * cluster-core sends back: CLUSTER_GAUGES (0x310) and CLUSTER_TELLTALES (0x311).
+ *
+ * Where it runs: on a VIRTUAL bus only. The intended set-up is CANoe 17 SP3
+ * or newer joined to a Vector SIL Kit CAN network, with sil-kit-adapter-vcan
+ * bridging that network to vcan0 on the Linux machine that runs cluster-core.
+ * See tests/canoe/README.md.
+ *
+ * SAFETY: this is a bench protocol, not a vehicle's. 0x0C0 may be a real
+ * message on a vehicle bus. Never assign this test module's channel to a CAN
+ * interface that is connected to a vehicle, and never let it transmit on a
+ * physical bus unless that bench test has been explicitly approved.
+ *
+ * Do not run ecu-sim at the same time: this module must be the only ECU.
+ *
+ * The frames are encoded and decoded byte by byte here, so the module needs
+ * no database. tests/canoe/cluster_bench.dbc is for the Trace and Graphics
+ * windows only.
+ *
+ * Status: written December 2026, not yet compiled or run in CANoe. The
+ * functions between the PURE-HELPERS markers are compiled as C and checked
+ * against the cluster's own codec by tests/canoe/check_capl_helpers.sh.
+ *
+ * CAPL note: local variables in CAPL are static, so every function below
+ * assigns its locals before use instead of relying on initialisers.
+ */
+
+includes
+{
+}
+
+variables
+{
+  /* ---- Identifiers and timing (docs/can-protocol.md) --------------------- */
+  const dword kIdEcu        = 0x0C0;
+  const dword kEcuCycleMs   = 20;
+
+  /* ---- Pass limits (ms). Generous, because SIL Kit adds network latency. -- */
+  const dword kGaugesAvgMin    = 18;   /* average gauges period, 20 ms nominal */
+  const dword kGaugesAvgMax    = 22;
+  const dword kGaugesGapMax    = 60;   /* longest gap between gauges frames */
+  const dword kTellAvgMin      = 90;   /* average telltales period, 100 ms nominal */
+  const dword kTellAvgMax      = 110;
+  const dword kTellGapMax      = 200;
+  const dword kTimeoutMinMs    = 90;   /* ECU loss -> invalid gauges, 100 ms in the core */
+  const dword kTimeoutMaxMs    = 200;
+  const dword kReactMs         = 300;  /* any other reaction (values, lamps, mode) */
+  const dword kErrHoldMinMs    = 980;  /* ecu_errors held 1000 ms after the last bad frame */
+  const dword kErrHoldMaxMs    = 1200;
+  const dword kBlinkPeriodMs   = 666;  /* CL_BLINK_PERIOD_MS */
+  const dword kBlinkOnMs       = 333;  /* CL_BLINK_ON_MS */
+  const dword kBlinkTolMs      = 30;
+
+  /* Set to 1 to run group 6, which needs a tester to send stalk commands to
+     cluster-core's mock-input FIFO on the Linux machine. */
+  const int kRunManualTests = 0;
+
+  /* ---- Signal constants ------------------------------------------------- */
+  const dword kInvalid16 = 0xFFFF;
+  const dword kInvalid8  = 0xFF;
+  const dword kStatusEcuTimeout = 0x01;
+  const dword kStatusEcuErrors  = 0x02;
+  const dword kFlagMil      = 0x01;
+  const dword kFlagRunning  = 0x02;
+  const dword kModeRun      = 1;
+  const dword kModeDegraded = 2;
+
+  /* ---- Fault injection kinds -------------------------------------------- */
+  const int kInjNone       = 0;
+  const int kInjBadCrc     = 1;  /* CRC byte flipped */
+  const int kInjCrcOtherId = 2;  /* CRC computed for ID 0x0C1 instead of 0x0C0 */
+  const int kInjDlc7       = 3;  /* only 7 data bytes */
+  const int kInjResByte5   = 4;  /* reserved bit 2 of byte 5 set, CRC correct */
+  const int kInjResNibble  = 5;  /* reserved upper nibble of byte 6 set, CRC correct */
+  const int kInjRpmRange   = 6;  /* engine speed 60001 raw (max 60000), CRC correct */
+  const int kInjSpeedRange = 7;  /* vehicle speed 40001 raw (max 40000), CRC correct */
+  const int kInjCoolRange  = 8;  /* coolant 216 raw (max 215), CRC correct */
+  const int kInjRepeat     = 9;  /* same alive counter as the previous frame */
+  const int kInjJump       = 10; /* alive counter jumps by 8 (more than 3) */
+
+  /* ---- Wait conditions -------------------------------------------------- */
+  const int kWGaugesEq      = 1; /* gauges show gExp*, no ecu_timeout */
+  const int kWGaugesInvalid = 2; /* all three gauges invalid and ecu_timeout set */
+  const int kWErrorsSet     = 3;
+  const int kWErrorsClear   = 4;
+  const int kWMil           = 5; /* telltale MIL == arg */
+  const int kWEcuFault      = 6; /* telltale ecu_comm_fault == arg */
+  const int kWMode          = 7; /* telltale core_mode == arg */
+  const int kWTurnReq       = 8; /* telltale turn_request == arg */
+  const int kWSeen          = 9; /* at least one gauges and one telltales frame */
+
+  /* ---- ECU stand-in ------------------------------------------------------ */
+  message 0x0C0 gEcuMsg;
+  msTimer tEcu;
+  int   gEcuOn;           /* 1 = send a frame every 20 ms */
+  dword gEcuQrpm;         /* engine speed, 0.25 rpm/bit */
+  dword gEcuSpeed;        /* vehicle speed, 0.01 km/h/bit */
+  dword gEcuCool;         /* coolant, degC + 40 */
+  dword gEcuFlags;        /* bit 0 MIL request, bit 1 engine running */
+  dword gEcuNextCounter;  /* alive counter of the next good frame, 0..15 */
+  dword gEcuSkip;         /* counter values to skip before the next frame (lost frames) */
+  dword gEcuLastTx;       /* timeNow() of the last frame sent, 10 us units */
+  int   gInjKind;
+  int   gInjLeft;         /* injected frames still to send */
+  int   gInjIndex;        /* index of the next injected frame */
+  dword gInjSpeed;        /* marker speed carried by injected frames */
+  dword gInjLastTx;       /* timeNow() of the last injected frame */
+
+  /* Values the gauges should show (set together with the ECU values). */
+  dword gExpSpeed;
+  dword gExpRpm;
+  dword gExpCool;
+
+  /* ---- CLUSTER_GAUGES monitor ------------------------------------------- */
+  int   gGSeen;           /* valid frames since the last reset */
+  int   gGBad;            /* frames with wrong DLC, CRC, reserved bits or range */
+  int   gGCounterErr;     /* alive counter did not advance by exactly 1 */
+  int   gGHaveCounter;
+  dword gGLastCounter;
+  dword gGFirstTime;      /* this.time of the first and last frame, 10 us */
+  dword gGLastTime;
+  dword gGMaxGap;         /* 10 us */
+  dword gGMinGap;
+  int   gGFrames;         /* all frames, for the cycle time */
+  dword gGSpeed;          /* last decoded values */
+  dword gGRpm;
+  dword gGCool;
+  dword gGStatus;
+  int   gCheckValues;     /* 1 = count frames that differ from gExp* */
+  int   gValueMismatch;
+  int   gTimeoutSeen;
+
+  /* ---- CLUSTER_TELLTALES monitor ---------------------------------------- */
+  int   gTSeen;
+  int   gTBad;
+  int   gTCounterErr;
+  int   gTHaveCounter;
+  dword gTLastCounter;
+  dword gTFirstTime;
+  dword gTLastTime;
+  dword gTMaxGap;
+  dword gTMinGap;
+  int   gTFrames;
+  dword gTLeft;
+  dword gTRight;
+  dword gTHazard;
+  dword gTMil;
+  dword gTEcuFault;
+  dword gTInputFault;
+  dword gTTurnReq;
+  dword gTIgnition;
+  dword gTMode;
+  /* left indicator blink measurement */
+  dword gBlinkLastRise;
+  dword gBlinkPeriodSum;
+  int   gBlinkPeriods;
+  dword gBlinkOnSum;
+  int   gBlinkOns;
+
+  int   gBenchOk;
+
+  /* ---- Test data for case 2.2: qrpm, speed, coolant raw, expected rpm ---- */
+  dword gScaleQrpm[7]  = {60000, 0,    9997, 9998, 10001, 10002, 32000};
+  dword gScaleSpeed[7] = {40000, 0,    1,    100,  12345, 39999, 20000};
+  dword gScaleCool[7]  = {215,   0,    40,   41,   130,   214,   1};
+  dword gScaleRpm[7]   = {15000, 0,    2499, 2500, 2500,  2501,  8000};
+}
+
+/* ==== PURE-HELPERS BEGIN ====================================================
+ * Plain C-compatible functions: no CAPL-only syntax between these markers.
+ * check_capl_helpers.sh compiles this block as C against core/src/can_codec.c.
+ */
+
+/* CRC-8 SAE J1850: poly 0x1D, init 0xFF, final XOR 0xFF, not reflected. */
+byte Crc8J1850(byte data[], int len)
+{
+  dword crc;
+  int i;
+  int b;
+  crc = 0xFF;
+  for (i = 0; i < len; i++)
+  {
+    crc = crc ^ data[i];
+    for (b = 0; b < 8; b++)
+    {
+      if ((crc & 0x80) != 0)
+        crc = ((crc << 1) ^ 0x1D) & 0xFF;
+      else
+        crc = (crc << 1) & 0xFF;
+    }
+  }
+  return (byte)((crc ^ 0xFF) & 0xFF);
+}
+
+/* Message CRC: J1850 over [low byte of the CAN ID, data[0..6]]. */
+byte MsgCrc(dword id, byte data[])
+{
+  byte tmp[8];
+  int i;
+  tmp[0] = (byte)(id & 0xFF);
+  for (i = 0; i < 7; i++)
+    tmp[i + 1] = data[i];
+  return Crc8J1850(tmp, 8);
+}
+
+/* ECU_POWERTRAIN payload with alive counter and CRC (8 bytes into buf). */
+void EncodeEcu(byte buf[], dword qrpm, dword speed, dword cool, dword flags, dword counter)
+{
+  buf[0] = (byte)(qrpm & 0xFF);
+  buf[1] = (byte)((qrpm >> 8) & 0xFF);
+  buf[2] = (byte)(speed & 0xFF);
+  buf[3] = (byte)((speed >> 8) & 0xFF);
+  buf[4] = (byte)(cool & 0xFF);
+  buf[5] = (byte)(flags & 0xFF);
+  buf[6] = (byte)(counter & 0x0F);
+  buf[7] = MsgCrc(0x0C0, buf);
+}
+
+/* Gauges rpm the core should send for an ECU engine speed in 0.25 rpm:
+   rounded to the nearest rpm, invalid stays invalid. */
+dword ExpectedRpm(dword qrpm)
+{
+  if (qrpm == 0xFFFF)
+    return 0xFFFF;
+  return (qrpm + 2) / 4;
+}
+
+/* Common checks of every cluster message.
+   Returns 0 = ok, 1 = wrong DLC, 2 = wrong CRC, 3 = reserved bit set. */
+int CheckCommon(dword id, byte d[], dword dlc)
+{
+  if (dlc != 8)
+    return 1;
+  if (MsgCrc(id, d) != d[7])
+    return 2;
+  if ((d[6] & 0xF0) != 0)
+    return 3;
+  return 0;
+}
+
+/* CLUSTER_GAUGES: 0 = ok, 1 = DLC, 2 = CRC, 3 = reserved bit or out of range. */
+int CheckGauges(byte d[], dword dlc)
+{
+  int r;
+  dword spd;
+  dword rpm;
+  r = CheckCommon(0x310, d, dlc);
+  if (r != 0)
+    return r;
+  spd = d[0] + d[1] * 256;
+  rpm = d[2] + d[3] * 256;
+  if ((d[5] & 0xFC) != 0)
+    return 3;
+  if (spd != 0xFFFF && spd > 40000)
+    return 3;
+  if (rpm != 0xFFFF && rpm > 15000)
+    return 3;
+  if (d[4] != 0xFF && d[4] > 215)
+    return 3;
+  return 0;
+}
+
+/* CLUSTER_TELLTALES: 0 = ok, 1 = DLC, 2 = CRC, 3 = reserved bit or bad mode. */
+int CheckTelltales(byte d[], dword dlc)
+{
+  int r;
+  r = CheckCommon(0x311, d, dlc);
+  if (r != 0)
+    return r;
+  if ((d[1] & 0xF0) != 0)
+    return 3;
+  if (d[2] > 3)
+    return 3;
+  if (d[3] != 0 || d[4] != 0 || d[5] != 0)
+    return 3;
+  return 0;
+}
+
+/* out: [0] speed 0.01 km/h, [1] rpm, [2] coolant raw, [3] status, [4] counter */
+void DecodeGauges(byte d[], dword out[])
+{
+  out[0] = d[0] + d[1] * 256;
+  out[1] = d[2] + d[3] * 256;
+  out[2] = d[4];
+  out[3] = d[5];
+  out[4] = d[6] & 0x0F;
+}
+
+/* out: [0] left lamp, [1] right lamp, [2] high beam, [3] low beam, [4] hazard,
+   [5] MIL, [6] ecu_comm_fault, [7] input_fault, [8] turn_request,
+   [9] flash_to_pass, [10] ignition, [11] core_mode, [12] counter */
+void DecodeTelltales(byte d[], dword out[])
+{
+  int i;
+  for (i = 0; i < 8; i++)
+    out[i] = (d[0] >> i) & 0x01;
+  out[8] = d[1] & 0x03;
+  out[9] = (d[1] >> 2) & 0x01;
+  out[10] = (d[1] >> 3) & 0x01;
+  out[11] = d[2];
+  out[12] = d[6] & 0x0F;
+}
+
+/* One injected (faulty) ECU frame into buf. Returns its DLC.
+   next = alive counter of the next good frame; the last good one was next-1.
+   Malformed frames carry the marker speed injSpeed, which must never appear
+   on the gauges. */
+int BuildInjected(byte buf[], int kind, int index, dword qrpm, dword speed, dword cool,
+                  dword flags, dword next, dword injSpeed)
+{
+  dword prev;
+  int dlc;
+  prev = (next + 15) & 0x0F;
+  dlc = 8;
+  if (kind == kInjRpmRange)
+    EncodeEcu(buf, 60001, speed, cool, flags, next);
+  else if (kind == kInjSpeedRange)
+    EncodeEcu(buf, qrpm, 40001, cool, flags, next);
+  else if (kind == kInjCoolRange)
+    EncodeEcu(buf, qrpm, speed, 216, flags, next);
+  else if (kind == kInjResByte5)
+    EncodeEcu(buf, qrpm, injSpeed, cool, flags | 0x04, next);
+  else if (kind == kInjRepeat)
+    EncodeEcu(buf, qrpm, injSpeed, cool, flags, prev);
+  else if (kind == kInjJump && index == 0)
+    EncodeEcu(buf, qrpm, injSpeed, cool, flags, (prev + 8) & 0x0F); /* jump of 8 */
+  else if (kind == kInjJump)
+    EncodeEcu(buf, qrpm, injSpeed, cool, flags, prev);              /* and back: 8 again */
+  else
+    EncodeEcu(buf, qrpm, injSpeed, cool, flags, next);
+
+  if (kind == kInjBadCrc)
+    buf[7] = (byte)(buf[7] ^ 0x01);
+  if (kind == kInjCrcOtherId)
+    buf[7] = MsgCrc(0x0C1, buf);
+  if (kind == kInjResNibble)
+  {
+    buf[6] = (byte)(buf[6] | 0x10);
+    buf[7] = MsgCrc(kIdEcu, buf);
+  }
+  if (kind == kInjDlc7)
+    dlc = 7;
+  return dlc;
+}
+
+/* ==== PURE-HELPERS END ==================================================== */
+
+/* ---- Monitors ------------------------------------------------------------ */
+
+on message 0x310
+{
+  byte d[8];
+  dword v[5];
+  dword gap;
+  int i;
+
+  for (i = 0; i < 8; i++)
+    d[i] = 0;
+  for (i = 0; i < 8 && i < this.dlc; i++)
+    d[i] = this.byte(i);
+
+  /* cycle time over every frame */
+  if (gGFrames == 0)
+  {
+    gGFirstTime = this.time;
+  }
+  else
+  {
+    gap = this.time - gGLastTime;
+    if (gap > gGMaxGap)
+      gGMaxGap = gap;
+    if (gap < gGMinGap)
+      gGMinGap = gap;
+  }
+  gGLastTime = this.time;
+  gGFrames++;
+
+  if (CheckGauges(d, this.dlc) != 0)
+  {
+    gGBad++;
+    return;
+  }
+  DecodeGauges(d, v);
+  if (gGHaveCounter && ((v[4] - gGLastCounter) & 0x0F) != 1)
+    gGCounterErr++;
+  gGHaveCounter = 1;
+  gGLastCounter = v[4];
+
+  gGSpeed = v[0];
+  gGRpm = v[1];
+  gGCool = v[2];
+  gGStatus = v[3];
+  gGSeen++;
+
+  if (gCheckValues)
+  {
+    if ((gGStatus & kStatusEcuTimeout) != 0)
+      gTimeoutSeen++;
+    if (gGSpeed != gExpSpeed || gGRpm != gExpRpm || gGCool != gExpCool)
+      gValueMismatch++;
+  }
+}
+
+on message 0x311
+{
+  byte d[8];
+  dword v[13];
+  dword gap;
+  int i;
+
+  for (i = 0; i < 8; i++)
+    d[i] = 0;
+  for (i = 0; i < 8 && i < this.dlc; i++)
+    d[i] = this.byte(i);
+
+  if (gTFrames == 0)
+  {
+    gTFirstTime = this.time;
+  }
+  else
+  {
+    gap = this.time - gTLastTime;
+    if (gap > gTMaxGap)
+      gTMaxGap = gap;
+    if (gap < gTMinGap)
+      gTMinGap = gap;
+  }
+  gTLastTime = this.time;
+  gTFrames++;
+
+  if (CheckTelltales(d, this.dlc) != 0)
+  {
+    gTBad++;
+    return;
+  }
+  DecodeTelltales(d, v);
+  if (gTHaveCounter && ((v[12] - gTLastCounter) & 0x0F) != 1)
+    gTCounterErr++;
+  gTHaveCounter = 1;
+  gTLastCounter = v[12];
+
+  /* left indicator edges, for the blink test */
+  if (v[0] == 1 && gTLeft == 0)
+  {
+    if (gBlinkLastRise != 0)
+    {
+      gBlinkPeriodSum = gBlinkPeriodSum + (this.time - gBlinkLastRise);
+      gBlinkPeriods++;
+    }
+    gBlinkLastRise = this.time;
+  }
+  if (v[0] == 0 && gTLeft == 1 && gBlinkLastRise != 0)
+  {
+    gBlinkOnSum = gBlinkOnSum + (this.time - gBlinkLastRise);
+    gBlinkOns++;
+  }
+
+  gTLeft = v[0];
+  gTRight = v[1];
+  gTHazard = v[4];
+  gTMil = v[5];
+  gTEcuFault = v[6];
+  gTInputFault = v[7];
+  gTTurnReq = v[8];
+  gTIgnition = v[10];
+  gTMode = v[11];
+  gTSeen++;
+}
+
+/* ---- ECU stand-in -------------------------------------------------------- */
+
+on timer tEcu
+{
+  if (gEcuOn)
+  {
+    SendEcuFrame();
+    setTimer(tEcu, kEcuCycleMs);
+  }
+}
+
+void SendEcuFrame()
+{
+  byte buf[8];
+  int dlc;
+  int i;
+
+  if (gEcuSkip > 0)
+  {
+    gEcuNextCounter = (gEcuNextCounter + gEcuSkip) & 0x0F;
+    gEcuSkip = 0;
+  }
+  if (gInjLeft > 0)
+  {
+    /* Injected frames never use up a counter value, so the next good frame
+       follows the last good one and causes no extra counter error. */
+    dlc = BuildInjected(buf, gInjKind, gInjIndex, gEcuQrpm, gEcuSpeed, gEcuCool, gEcuFlags,
+                        gEcuNextCounter, gInjSpeed);
+    gInjLeft--;
+    gInjIndex++;
+    gInjLastTx = timeNow();
+  }
+  else
+  {
+    EncodeEcu(buf, gEcuQrpm, gEcuSpeed, gEcuCool, gEcuFlags, gEcuNextCounter);
+    dlc = 8;
+    gEcuNextCounter = (gEcuNextCounter + 1) & 0x0F;
+  }
+
+  gEcuMsg.dlc = dlc;
+  for (i = 0; i < 8; i++)
+    gEcuMsg.byte(i) = buf[i];
+  output(gEcuMsg);
+  gEcuLastTx = timeNow();
+}
+
+void EcuStart()
+{
+  if (!gEcuOn)
+  {
+    gEcuOn = 1;
+    setTimer(tEcu, kEcuCycleMs);
+  }
+}
+
+void EcuStop()
+{
+  gEcuOn = 0;
+  cancelTimer(tEcu);
+}
+
+/* Sets the ECU values and the gauge values that should follow from them. */
+void SetEcu(dword qrpm, dword speed, dword cool, dword flags)
+{
+  gEcuQrpm = qrpm;
+  gEcuSpeed = speed;
+  gEcuCool = cool;
+  gEcuFlags = flags;
+  gExpSpeed = speed;
+  gExpRpm = ExpectedRpm(qrpm);
+  gExpCool = cool;
+}
+
+/* Base values: 2000 rpm, 50.00 km/h, 80 degC, engine running, MIL off. */
+void SetEcuBase()
+{
+  SetEcu(8000, 5000, 120, kFlagRunning);
+}
+
+void Inject(int kind, int frames)
+{
+  gInjSpeed = 19999;   /* 199.99 km/h: must never appear on the gauges */
+  gInjIndex = 0;
+  gInjKind = kind;
+  gInjLeft = frames;
+}
+
+/* ---- State and waiting --------------------------------------------------- */
+
+void ResetMonitors()
+{
+  gGSeen = 0;
+  gGBad = 0;
+  gGCounterErr = 0;
+  gGHaveCounter = 0;
+  gGFrames = 0;
+  gGMaxGap = 0;
+  gGMinGap = 0xFFFFFFFF;
+  gTSeen = 0;
+  gTBad = 0;
+  gTCounterErr = 0;
+  gTHaveCounter = 0;
+  gTFrames = 0;
+  gTMaxGap = 0;
+  gTMinGap = 0xFFFFFFFF;
+}
+
+void ResetBlink()
+{
+  gBlinkLastRise = 0;
+  gBlinkPeriodSum = 0;
+  gBlinkPeriods = 0;
+  gBlinkOnSum = 0;
+  gBlinkOns = 0;
+}
+
+void InitState()
+{
+  EcuStop();
+  gEcuNextCounter = 0;
+  gEcuSkip = 0;
+  gInjKind = kInjNone;
+  gInjLeft = 0;
+  gInjIndex = 0;
+  gCheckValues = 0;
+  gValueMismatch = 0;
+  gTimeoutSeen = 0;
+  gGSpeed = kInvalid16;
+  gGRpm = kInvalid16;
+  gGCool = kInvalid8;
+  gGStatus = 0;
+  gTLeft = 0;
+  gTRight = 0;
+  gTHazard = 0;
+  gTMil = 0;
+  gTEcuFault = 0;
+  gTInputFault = 0;
+  gTTurnReq = 0;
+  gTIgnition = 0;
+  gTMode = 0;
+  gBenchOk = 0;
+  SetEcuBase();
+  ResetMonitors();
+  ResetBlink();
+}
+
+int Cond(int what, dword arg)
+{
+  if (what == kWGaugesEq)
+    return gGSeen > 0 && (gGStatus & kStatusEcuTimeout) == 0 &&
+           gGSpeed == gExpSpeed && gGRpm == gExpRpm && gGCool == gExpCool;
+  if (what == kWGaugesInvalid)
+    return gGSeen > 0 && (gGStatus & kStatusEcuTimeout) != 0 &&
+           gGSpeed == kInvalid16 && gGRpm == kInvalid16 && gGCool == kInvalid8;
+  if (what == kWErrorsSet)
+    return gGSeen > 0 && (gGStatus & kStatusEcuErrors) != 0;
+  if (what == kWErrorsClear)
+    return gGSeen > 0 && (gGStatus & kStatusEcuErrors) == 0;
+  if (what == kWMil)
+    return gTSeen > 0 && gTMil == arg;
+  if (what == kWEcuFault)
+    return gTSeen > 0 && gTEcuFault == arg;
+  if (what == kWMode)
+    return gTSeen > 0 && gTMode == arg;
+  if (what == kWTurnReq)
+    return gTSeen > 0 && gTTurnReq == arg;
+  if (what == kWSeen)
+    return gGSeen > 0 && gTSeen > 0;
+  return 0;
+}
+
+/* Polls a condition every 5 ms. Returns the time it took in ms, or -1. */
+long WaitFor(int what, dword arg, dword timeoutMs)
+{
+  dword t0;
+  dword elapsedMs;
+  t0 = timeNow();
+  while (1)
+  {
+    elapsedMs = (timeNow() - t0) / 100;
+    if (Cond(what, arg))
+      return elapsedMs;
+    if (elapsedMs >= timeoutMs)
+      return -1;
+    TestWaitForTimeout(5);
+  }
+  return -1;
+}
+
+/* Milliseconds since a timeNow() value. */
+dword MsSince(dword t)
+{
+  return (timeNow() - t) / 100;
+}
+
+/* Known starting point for each test: ECU stream on with the base values,
+   the gauges showing them, and no ECU error in the last second. */
+int Baseline(char step[])
+{
+  gInjLeft = 0;
+  gInjKind = kInjNone;
+  gEcuSkip = 0;
+  gCheckValues = 0;
+  SetEcuBase();
+  EcuStart();
+  if (WaitFor(kWGaugesEq, 0, 1000) < 0)
+  {
+    TestStepFail(step, "Baseline: the gauges did not show the ECU base values (2000 rpm, 50.00 km/h, 80 degC) within 1 s");
+    return 0;
+  }
+  if (WaitFor(kWErrorsClear, 0, 1500) < 0)
+  {
+    TestStepFail(step, "Baseline: ecu_errors did not clear within 1.5 s");
+    return 0;
+  }
+  return 1;
+}
+
+void StartValueCheck()
+{
+  gValueMismatch = 0;
+  gTimeoutSeen = 0;
+  gCheckValues = 1;
+}
+
+/* Pass or fail one step with a formatted number. */
+void Expect(char step[], int ok, char text[], long value)
+{
+  char buf[256];
+  snprintf(buf, elcount(buf), text, value);
+  if (ok)
+    TestStepPass(step, buf);
+  else
+    TestStepFail(step, buf);
+}
+
+/* ---- Group 0: bench present --------------------------------------------- */
+
+testcase TC_0_1_ClusterOnBus()
+{
+  long t;
+  TestCaseTitle("0.1", "cluster-core is on the bus and answers the ECU");
+  InitState();
+  SetEcuBase();
+  EcuStart();
+  t = WaitFor(kWSeen, 0, 2000);
+  if (t < 0)
+  {
+    TestStepFail("0.1.1", "No CLUSTER_GAUGES (0x310) or CLUSTER_TELLTALES (0x311) within 2 s. Is cluster-core running on vcan0, and are the SIL Kit registry and sil-kit-adapter-vcan running?");
+    return;
+  }
+  Expect("0.1.1", 1, "Gauges and telltales frames seen after %d ms", t);
+  t = WaitFor(kWGaugesEq, 0, 1000);
+  Expect("0.1.2", t >= 0, "Gauges show the ECU values (-1 = not within 1 s): %d ms", t);
+  if (gTTurnReq != 0 || gTHazard != 0)
+    TestStepWarning("0.1.3", "A stalk or hazard is active. Switch them off on the Linux side; the cycle-time test expects no blinking.");
+  gBenchOk = (t >= 0);
+}
+
+/* ---- Group 1: cluster output frames ---------------------------------------- */
+
+testcase TC_1_1_OutputFramesE2E()
+{
+  TestCaseTitle("1.1", "Output frames: DLC 8, CRC, alive counter and reserved bits");
+  if (!Baseline("1.1.0"))
+    return;
+  ResetMonitors();
+  TestWaitForTimeout(3000);
+  Expect("1.1.1", gGSeen >= 120, "Valid CLUSTER_GAUGES frames in 3 s (expect about 150): %d", gGSeen);
+  Expect("1.1.2", gTSeen >= 24, "Valid CLUSTER_TELLTALES frames in 3 s (expect about 30): %d", gTSeen);
+  Expect("1.1.3", gGBad == 0, "Gauges frames with a wrong DLC, CRC, reserved bit or range: %d", gGBad);
+  Expect("1.1.4", gTBad == 0, "Telltales frames with a wrong DLC, CRC, reserved bit or mode: %d", gTBad);
+  Expect("1.1.5", gGCounterErr == 0, "Gauges alive counter steps other than +1: %d", gGCounterErr);
+  Expect("1.1.6", gTCounterErr == 0, "Telltales alive counter steps other than +1: %d", gTCounterErr);
+}
+
+testcase TC_1_2_CycleTimes()
+{
+  char buf[256];
+  float avgGauges;
+  float avgTell;
+  TestCaseTitle("1.2", "Cycle times: gauges 20 ms, telltales 100 ms");
+  if (!Baseline("1.2.0"))
+    return;
+  ResetMonitors();
+  TestWaitForTimeout(3000);
+  if (gGFrames < 2 || gTFrames < 2)
+  {
+    TestStepFail("1.2.1", "Too few frames to measure");
+    return;
+  }
+  avgGauges = (gGLastTime - gGFirstTime) / 100.0 / (gGFrames - 1);
+  avgTell = (gTLastTime - gTFirstTime) / 100.0 / (gTFrames - 1);
+
+  snprintf(buf, elcount(buf), "Gauges: average %.2f ms (limit %d..%d), shortest %.2f ms, longest %.2f ms (limit %d)",
+           avgGauges, kGaugesAvgMin, kGaugesAvgMax, gGMinGap / 100.0, gGMaxGap / 100.0, kGaugesGapMax);
+  if (avgGauges >= kGaugesAvgMin && avgGauges <= kGaugesAvgMax && gGMaxGap <= kGaugesGapMax * 100)
+    TestStepPass("1.2.1", buf);
+  else
+    TestStepFail("1.2.1", buf);
+
+  snprintf(buf, elcount(buf), "Telltales: average %.2f ms (limit %d..%d), shortest %.2f ms, longest %.2f ms (limit %d)",
+           avgTell, kTellAvgMin, kTellAvgMax, gTMinGap / 100.0, gTMaxGap / 100.0, kTellGapMax);
+  if (avgTell >= kTellAvgMin && avgTell <= kTellAvgMax && gTMaxGap <= kTellGapMax * 100)
+    TestStepPass("1.2.2", buf);
+  else
+    TestStepFail("1.2.2", buf);
+}
+
+/* ---- Group 2: ECU values to gauges and lamps ------------------------------ */
+
+testcase TC_2_1_ReferenceFrame()
+{
+  long t;
+  TestCaseTitle("2.1", "Reference frame: 2500 rpm, 88.50 km/h, 90 degC");
+  if (!Baseline("2.1.0"))
+    return;
+  /* 0C0#10279222820201xx: 10000 x 0.25 rpm, 8850 x 0.01 km/h, 90 + 40 */
+  SetEcu(10000, 8850, 130, kFlagRunning);
+  t = WaitFor(kWGaugesEq, 0, kReactMs);
+  Expect("2.1.1", t >= 0, "Gauges show speed 8850, rpm 2500, coolant 130 raw (ms, -1 = not seen): %d", t);
+  Expect("2.1.2", gGStatus == 0, "Gauges status bits (ecu_timeout, ecu_errors) are 0: %d", gGStatus);
+  Expect("2.1.3", gTMode == kModeRun, "Core mode is RUN (1): %d", gTMode);
+  Expect("2.1.4", gTEcuFault == 0, "ecu_comm_fault lamp is off: %d", gTEcuFault);
+  Expect("2.1.5", gTMil == 0, "MIL lamp is off: %d", gTMil);
+}
+
+testcase TC_2_2_ScalingAndLimits()
+{
+  char buf[256];
+  long t;
+  int i;
+  TestCaseTitle("2.2", "Scaling, range limits and rpm rounding");
+  if (!Baseline("2.2.0"))
+    return;
+  for (i = 0; i < elcount(gScaleQrpm); i++)
+  {
+    SetEcu(gScaleQrpm[i], gScaleSpeed[i], gScaleCool[i], kFlagRunning);
+    if (gExpRpm != gScaleRpm[i])
+      TestStepFail("2.2.x", "Test table error: expected rpm does not match the rounding rule");
+    t = WaitFor(kWGaugesEq, 0, kReactMs);
+    snprintf(buf, elcount(buf), "ECU %d x 0.25 rpm, %d x 0.01 km/h, coolant raw %d -> gauges rpm %d, speed %d, coolant %d (shown: rpm %d, speed %d, coolant %d)",
+             gScaleQrpm[i], gScaleSpeed[i], gScaleCool[i], gExpRpm, gExpSpeed, gExpCool, gGRpm, gGSpeed, gGCool);
+    if (t >= 0)
+      TestStepPass("2.2.1", buf);
+    else
+      TestStepFail("2.2.1", buf);
+  }
+}
+
+testcase TC_2_3_EcuInvalidValues()
+{
+  long t;
+  TestCaseTitle("2.3", "ECU sends 'invalid' values: gauges show invalid, never zero");
+  if (!Baseline("2.3.0"))
+    return;
+  SetEcu(kInvalid16, kInvalid16, kInvalid8, kFlagRunning);
+  t = WaitFor(kWGaugesEq, 0, kReactMs);
+  Expect("2.3.1", t >= 0, "Gauges carry 0xFFFF / 0xFFFF / 0xFF without ecu_timeout (ms, -1 = not seen): %d", t);
+  TestWaitForTimeout(200);
+  Expect("2.3.2", gTMode == kModeRun, "Core mode stays RUN, the ECU itself is alive: %d", gTMode);
+  Expect("2.3.3", gTEcuFault == 0, "ecu_comm_fault lamp stays off: %d", gTEcuFault);
+}
+
+testcase TC_2_4_MilLamp()
+{
+  long t;
+  TestCaseTitle("2.4", "MIL request from the ECU switches the MIL lamp");
+  if (!Baseline("2.4.0"))
+    return;
+  SetEcu(8000, 5000, 120, kFlagRunning | kFlagMil);
+  t = WaitFor(kWMil, 1, kReactMs);
+  Expect("2.4.1", t >= 0, "MIL lamp on after the ECU requests it (ms, -1 = not seen): %d", t);
+  SetEcuBase();
+  t = WaitFor(kWMil, 0, kReactMs);
+  Expect("2.4.2", t >= 0, "MIL lamp off after the request ends (ms, -1 = not seen): %d", t);
+}
+
+/* ---- Group 3: ECU loss and recovery ------------------------------------- */
+
+testcase TC_3_1_EcuLoss()
+{
+  long t;
+  dword sinceLast;
+  TestCaseTitle("3.1", "ECU stops: invalid gauges, ECU fault lamp, DEGRADED, MIL off");
+  if (!Baseline("3.1.0"))
+    return;
+  /* MIL requested before the loss: the lamp must go off with the ECU. */
+  SetEcu(8000, 5000, 120, kFlagRunning | kFlagMil);
+  if (WaitFor(kWMil, 1, kReactMs) < 0)
+    TestStepWarning("3.1.0", "MIL lamp did not come on before the ECU loss");
+  EcuStop();
+  t = WaitFor(kWGaugesInvalid, 0, 1000);
+  sinceLast = MsSince(gEcuLastTx);
+  if (t < 0)
+  {
+    TestStepFail("3.1.1", "Gauges did not become invalid with ecu_timeout within 1 s of the last ECU frame");
+    return;
+  }
+  /* sinceLast is measured now; the detection happened t ms after EcuStop, and
+     EcuStop came less than one cycle after the last frame. */
+  Expect("3.1.1", sinceLast >= kTimeoutMinMs && sinceLast <= kTimeoutMaxMs + 5,
+         "Gauges invalid + ecu_timeout this many ms after the last ECU frame (limit 90..205): %d", sinceLast);
+  t = WaitFor(kWEcuFault, 1, kReactMs);
+  Expect("3.1.2", t >= 0, "ecu_comm_fault lamp on (ms, -1 = not seen): %d", t);
+  t = WaitFor(kWMode, kModeDegraded, kReactMs);
+  Expect("3.1.3", t >= 0, "Core mode DEGRADED (ms, -1 = not seen): %d", t);
+  Expect("3.1.4", gTMil == 0, "MIL lamp off, because ECU data is no longer valid: %d", gTMil);
+}
+
+testcase TC_3_2_EcuRecovery()
+{
+  long t;
+  TestCaseTitle("3.2", "ECU returns: one frame is not enough, two in a row recover");
+  SetEcuBase();
+  if (gEcuOn || !Cond(kWGaugesInvalid, 0))
+  {
+    EcuStop();
+    if (WaitFor(kWGaugesInvalid, 0, 1000) < 0)
+    {
+      TestStepFail("3.2.0", "Could not reach the ECU timeout state");
+      return;
+    }
+  }
+  SendEcuFrame();
+  TestWaitForTimeout(60);
+  Expect("3.2.1", Cond(kWGaugesInvalid, 0), "60 ms after a single ECU frame the gauges are still invalid (1 = yes): %d", Cond(kWGaugesInvalid, 0));
+  EcuStart();
+  t = WaitFor(kWGaugesEq, 0, kReactMs);
+  Expect("3.2.2", t >= 0, "Gauges show the ECU values again once frames keep coming (ms, -1 = not seen): %d", t);
+  t = WaitFor(kWEcuFault, 0, kReactMs);
+  Expect("3.2.3", t >= 0, "ecu_comm_fault lamp off (ms, -1 = not seen): %d", t);
+  t = WaitFor(kWMode, kModeRun, kReactMs);
+  Expect("3.2.4", t >= 0, "Core mode back to RUN (ms, -1 = not seen): %d", t);
+}
+
+/* ---- Group 4: malformed ECU frames --------------------------------------- */
+
+/* Two malformed frames replace two good ones (40 ms). A wrongly accepted
+   frame would be shown in at least one gauges frame; the gap between good
+   frames stays 60 ms, so no timeout may occur. */
+void RunMalformed(char step[], int kind)
+{
+  long t;
+  if (!Baseline(step))
+    return;
+  StartValueCheck();
+  Inject(kind, 2);
+  t = WaitFor(kWErrorsSet, 0, kReactMs);
+  TestWaitForTimeout(200);
+  gCheckValues = 0;
+  Expect(step, t >= 0, "ecu_errors set in the gauges status (ms, -1 = not seen): %d", t);
+  Expect(step, gValueMismatch == 0, "Gauges kept the last good values (frames that differed: %d)", gValueMismatch);
+  Expect(step, gTimeoutSeen == 0, "No ECU timeout while the bad frames came (frames with ecu_timeout: %d)", gTimeoutSeen);
+}
+
+testcase TC_4_1_BadCrc()
+{
+  TestCaseTitle("4.1", "CRC byte wrong");
+  RunMalformed("4.1.1", kInjBadCrc);
+}
+
+testcase TC_4_2_CrcForOtherId()
+{
+  TestCaseTitle("4.2", "CRC computed for ID 0x0C1: the ID is part of the CRC");
+  RunMalformed("4.2.1", kInjCrcOtherId);
+}
+
+testcase TC_4_3_Dlc7()
+{
+  TestCaseTitle("4.3", "DLC 7 instead of 8");
+  RunMalformed("4.3.1", kInjDlc7);
+}
+
+testcase TC_4_4_ReservedBitByte5()
+{
+  TestCaseTitle("4.4", "Reserved bit in byte 5 set, CRC correct");
+  RunMalformed("4.4.1", kInjResByte5);
+}
+
+testcase TC_4_5_ReservedNibbleByte6()
+{
+  TestCaseTitle("4.5", "Reserved upper nibble of byte 6 set, CRC correct");
+  RunMalformed("4.5.1", kInjResNibble);
+}
+
+testcase TC_4_6_RpmOutOfRange()
+{
+  TestCaseTitle("4.6", "Engine speed 60001 x 0.25 rpm (above 15000 rpm), CRC correct");
+  RunMalformed("4.6.1", kInjRpmRange);
+}
+
+testcase TC_4_7_SpeedOutOfRange()
+{
+  TestCaseTitle("4.7", "Vehicle speed 40001 x 0.01 km/h (above 400 km/h), CRC correct");
+  RunMalformed("4.7.1", kInjSpeedRange);
+}
+
+testcase TC_4_8_CoolantOutOfRange()
+{
+  TestCaseTitle("4.8", "Coolant raw 216 (above 175 degC), CRC correct");
+  RunMalformed("4.8.1", kInjCoolRange);
+}
+
+testcase TC_4_9_ErrorHoldTime()
+{
+  long t;
+  dword held;
+  TestCaseTitle("4.9", "ecu_errors is held for 1 s after the last bad frame");
+  if (!Baseline("4.9.0"))
+    return;
+  Inject(kInjBadCrc, 1);
+  t = WaitFor(kWErrorsSet, 0, kReactMs);
+  Expect("4.9.1", t >= 0, "ecu_errors set (ms, -1 = not seen): %d", t);
+  if (t < 0)
+    return;
+  t = WaitFor(kWErrorsClear, 0, 2000);
+  held = MsSince(gInjLastTx);
+  if (t < 0)
+  {
+    TestStepFail("4.9.2", "ecu_errors did not clear within 2 s");
+    return;
+  }
+  Expect("4.9.2", held >= kErrHoldMinMs && held <= kErrHoldMaxMs,
+         "ecu_errors cleared this many ms after the bad frame (limit 980..1200): %d", held);
+}
+
+/* ---- Group 5: alive counter supervision ---------------------------------- */
+
+testcase TC_5_1_RepeatedCounter()
+{
+  TestCaseTitle("5.1", "Repeated alive counter (frozen sender): frames dropped");
+  RunMalformed("5.1.1", kInjRepeat);
+}
+
+testcase TC_5_2_LostFramesTolerated()
+{
+  long t;
+  TestCaseTitle("5.2", "Counter step of 3 (two frames lost): frame accepted, no error");
+  if (!Baseline("5.2.0"))
+    return;
+  /* New values and a counter that skips two values, in the same frame. */
+  SetEcu(12000, 7000, 110, kFlagRunning);
+  gEcuSkip = 2;
+  t = WaitFor(kWGaugesEq, 0, kReactMs);
+  Expect("5.2.1", t >= 0, "Gauges show the new values (3000 rpm, 70.00 km/h, 70 degC) (ms, -1 = not seen): %d", t);
+  TestWaitForTimeout(100);
+  Expect("5.2.2", (gGStatus & kStatusEcuErrors) == 0, "ecu_errors stays clear (1 = set): %d", (gGStatus & kStatusEcuErrors) != 0);
+}
+
+testcase TC_5_3_CounterJump()
+{
+  TestCaseTitle("5.3", "Alive counter jumps by 8: frames dropped, counter resyncs");
+  RunMalformed("5.3.1", kInjJump);
+}
+
+/* ---- Group 6: stalk to telltale (needs a tester, kRunManualTests) --------- */
+
+testcase TC_6_1_LeftIndicatorBlink()
+{
+  char buf[256];
+  long t;
+  float period;
+  float onTime;
+  TestCaseTitle("6.1", "Left indicator blinks at 1.5 Hz (666 ms period, 333 ms on)");
+  if (!Baseline("6.1.0"))
+    return;
+  TestStep("6.1.0", "Tester: on the Linux machine, send 'ignition=1' and then 'turn_left=1' to cluster-core's mock-input FIFO (waiting 30 s)");
+  write("ClusterTests: send ignition=1 and turn_left=1 to the mock-input FIFO now");
+  t = WaitFor(kWTurnReq, 1, 30000);
+  if (t < 0)
+  {
+    TestStepFail("6.1.1", "turn_request did not become LEFT within 30 s");
+    return;
+  }
+  ResetBlink();
+  TestWaitForTimeout(3500);
+  if (gBlinkPeriods < 3 || gBlinkOns < 3)
+  {
+    Expect("6.1.1", 0, "Too few blink cycles measured: %d", gBlinkPeriods);
+  }
+  else
+  {
+    period = gBlinkPeriodSum / 100.0 / gBlinkPeriods;
+    onTime = gBlinkOnSum / 100.0 / gBlinkOns;
+    snprintf(buf, elcount(buf), "Blink period %.1f ms over %d cycles (limit %d +- %d)", period, gBlinkPeriods, kBlinkPeriodMs, kBlinkTolMs);
+    if (period >= kBlinkPeriodMs - kBlinkTolMs && period <= kBlinkPeriodMs + kBlinkTolMs)
+      TestStepPass("6.1.1", buf);
+    else
+      TestStepFail("6.1.1", buf);
+    snprintf(buf, elcount(buf), "Lamp on for %.1f ms per cycle (limit %d +- %d)", onTime, kBlinkOnMs, kBlinkTolMs);
+    if (onTime >= kBlinkOnMs - kBlinkTolMs && onTime <= kBlinkOnMs + kBlinkTolMs)
+      TestStepPass("6.1.2", buf);
+    else
+      TestStepFail("6.1.2", buf);
+  }
+  TestStep("6.1.3", "Tester: send 'turn_left=0' to the mock-input FIFO (waiting 30 s)");
+  write("ClusterTests: send turn_left=0 to the mock-input FIFO now");
+  t = WaitFor(kWTurnReq, 0, 30000);
+  Expect("6.1.3", t >= 0, "turn_request back to OFF (ms, -1 = not seen): %d", t);
+}
+
+/* ---- Main ------------------------------------------------------------------ */
+
+void MainTest()
+{
+  TestModuleTitle("Pi 4 bench instrument cluster: CAN interface tests");
+  TestModuleDescription("CAPL plays the ECU on ECU_POWERTRAIN (0x0C0) and checks cluster-core's CLUSTER_GAUGES (0x310) and CLUSTER_TELLTALES (0x311), per docs/can-protocol.md. Virtual bus only (SIL Kit + vcan0).");
+
+  TestGroupBegin("0 Bench", "cluster-core is reachable");
+  TC_0_1_ClusterOnBus();
+  TestGroupEnd();
+
+  if (gBenchOk)
+  {
+    TestGroupBegin("1 Output frames", "End-to-end protection and cycle times of the cluster's own frames");
+    TC_1_1_OutputFramesE2E();
+    TC_1_2_CycleTimes();
+    TestGroupEnd();
+
+    TestGroupBegin("2 ECU values", "ECU signals reach the gauges and lamps with the right scaling");
+    TC_2_1_ReferenceFrame();
+    TC_2_2_ScalingAndLimits();
+    TC_2_3_EcuInvalidValues();
+    TC_2_4_MilLamp();
+    TestGroupEnd();
+
+    TestGroupBegin("3 ECU loss", "Timeout after 100 ms, recovery after two good frames");
+    TC_3_1_EcuLoss();
+    TC_3_2_EcuRecovery();
+    TestGroupEnd();
+
+    TestGroupBegin("4 Malformed ECU frames", "Rejected, never shown, reported as ecu_errors for 1 s");
+    TC_4_1_BadCrc();
+    TC_4_2_CrcForOtherId();
+    TC_4_3_Dlc7();
+    TC_4_4_ReservedBitByte5();
+    TC_4_5_ReservedNibbleByte6();
+    TC_4_6_RpmOutOfRange();
+    TC_4_7_SpeedOutOfRange();
+    TC_4_8_CoolantOutOfRange();
+    TC_4_9_ErrorHoldTime();
+    TestGroupEnd();
+
+    TestGroupBegin("5 Alive counter", "Repeated and jumping counters are dropped, small gaps tolerated");
+    TC_5_1_RepeatedCounter();
+    TC_5_2_LostFramesTolerated();
+    TC_5_3_CounterJump();
+    TestGroupEnd();
+
+    if (kRunManualTests)
+    {
+      TestGroupBegin("6 Stalks (tester)", "Needs stalk commands on the Linux side");
+      TC_6_1_LeftIndicatorBlink();
+      TestGroupEnd();
+    }
+  }
+
+  EcuStop();
+}

@@ -1,0 +1,118 @@
+VERSION "cluster bench protocol v0.1"
+
+
+NS_ :
+	NS_DESC_
+	CM_
+	BA_DEF_
+	BA_
+	VAL_
+	CAT_DEF_
+	CAT_
+	FILTER
+	BA_DEF_DEF_
+	EV_DATA_
+	ENVVAR_DATA_
+	SGTYPE_
+	SGTYPE_VAL_
+	BA_DEF_SGTYPE_
+	BA_SGTYPE_
+	SIG_TYPE_REF_
+	VAL_TABLE_
+	SIG_GROUP_
+	SIG_VALTYPE_
+	SIGTYPE_VALTYPE_
+	BO_TX_BU_
+	BA_DEF_REL_
+	BA_REL_
+	BA_DEF_DEF_REL_
+	BU_SG_REL_
+	BU_EV_REL_
+	BU_BO_REL_
+	SG_MUL_VAL_
+
+BS_:
+
+BU_: ECU ClusterCore Display
+
+
+BO_ 192 ECU_POWERTRAIN: 8 ECU
+ SG_ EngineSpeed : 0|16@1+ (0.25,0) [0|15000] "rpm" ClusterCore
+ SG_ VehicleSpeed : 16|16@1+ (0.01,0) [0|400] "km/h" ClusterCore
+ SG_ CoolantTemp : 32|8@1+ (1,-40) [-40|175] "degC" ClusterCore
+ SG_ MilRequest : 40|1@1+ (1,0) [0|1] "" ClusterCore
+ SG_ EngineRunning : 41|1@1+ (1,0) [0|1] "" ClusterCore
+ SG_ AliveCounter : 48|4@1+ (1,0) [0|15] "" ClusterCore
+ SG_ Crc : 56|8@1+ (1,0) [0|255] "" ClusterCore
+
+BO_ 784 CLUSTER_GAUGES: 8 ClusterCore
+ SG_ VehicleSpeed : 0|16@1+ (0.01,0) [0|400] "km/h" Display
+ SG_ EngineSpeed : 16|16@1+ (1,0) [0|15000] "rpm" Display
+ SG_ CoolantTemp : 32|8@1+ (1,-40) [-40|175] "degC" Display
+ SG_ EcuTimeout : 40|1@1+ (1,0) [0|1] "" Display
+ SG_ EcuErrors : 41|1@1+ (1,0) [0|1] "" Display
+ SG_ AliveCounter : 48|4@1+ (1,0) [0|15] "" Display
+ SG_ Crc : 56|8@1+ (1,0) [0|255] "" Display
+
+BO_ 785 CLUSTER_TELLTALES: 8 ClusterCore
+ SG_ TurnLeftLamp : 0|1@1+ (1,0) [0|1] "" Display
+ SG_ TurnRightLamp : 1|1@1+ (1,0) [0|1] "" Display
+ SG_ HighBeam : 2|1@1+ (1,0) [0|1] "" Display
+ SG_ LowBeam : 3|1@1+ (1,0) [0|1] "" Display
+ SG_ HazardActive : 4|1@1+ (1,0) [0|1] "" Display
+ SG_ Mil : 5|1@1+ (1,0) [0|1] "" Display
+ SG_ EcuCommFault : 6|1@1+ (1,0) [0|1] "" Display
+ SG_ InputFault : 7|1@1+ (1,0) [0|1] "" Display
+ SG_ TurnRequest : 8|2@1+ (1,0) [0|3] "" Display
+ SG_ FlashToPass : 10|1@1+ (1,0) [0|1] "" Display
+ SG_ IgnitionOn : 11|1@1+ (1,0) [0|1] "" Display
+ SG_ CoreMode : 16|8@1+ (1,0) [0|3] "" Display
+ SG_ AliveCounter : 48|4@1+ (1,0) [0|15] "" Display
+ SG_ Crc : 56|8@1+ (1,0) [0|255] "" Display
+
+
+CM_ "Bench protocol of the Pi 4 instrument cluster prototype (docs/can-protocol.md). Not from any vehicle. Never use it on a vehicle bus.";
+CM_ BU_ ECU "Engine ECU. On the bench: ecu-sim, or the CANoe test module ClusterTests.can.";
+CM_ BU_ ClusterCore "cluster-core";
+CM_ BU_ Display "cluster-display-lite or the Qt display";
+CM_ BO_ 192 "Every 20 ms. Timeout at cluster-core: 100 ms.";
+CM_ BO_ 784 "Every 20 ms. All three gauges carry their invalid value while ECU data is not valid.";
+CM_ BO_ 785 "Every 100 ms and on change, at least 10 ms apart.";
+CM_ SG_ 192 EngineSpeed "0xFFFF = invalid";
+CM_ SG_ 192 VehicleSpeed "0xFFFF = invalid";
+CM_ SG_ 192 CoolantTemp "0xFF = invalid";
+CM_ SG_ 192 AliveCounter "+1 per frame, modulo 16. Upper nibble of byte 6 is reserved and must be 0.";
+CM_ SG_ 192 Crc "CRC-8 SAE J1850 (poly 0x1D, init 0xFF, final XOR 0xFF) over the low byte of the ID and bytes 0 to 6.";
+CM_ SG_ 784 VehicleSpeed "0xFFFF = invalid";
+CM_ SG_ 784 EngineSpeed "Rounded from the ECU's 0.25 rpm. 0xFFFF = invalid";
+CM_ SG_ 784 CoolantTemp "0xFF = invalid";
+CM_ SG_ 784 EcuTimeout "No valid ECU data (timeout, or none since the 500 ms startup grace)";
+CM_ SG_ 784 EcuErrors "A malformed or out-of-sequence ECU frame in the last 1 s";
+CM_ SG_ 784 AliveCounter "+1 per frame, modulo 16";
+CM_ SG_ 784 Crc "CRC-8 SAE J1850 over the low byte of the ID and bytes 0 to 6";
+CM_ SG_ 785 TurnLeftLamp "Current blink phase, computed by cluster-core";
+CM_ SG_ 785 TurnRightLamp "Current blink phase, computed by cluster-core";
+CM_ SG_ 785 Mil "From the ECU, only while ECU data is valid";
+CM_ SG_ 785 EcuCommFault "ECU_POWERTRAIN timed out";
+CM_ SG_ 785 InputFault "Left and right together, or an input read failure";
+CM_ SG_ 785 AliveCounter "+1 per frame, modulo 16";
+CM_ SG_ 785 Crc "CRC-8 SAE J1850 over the low byte of the ID and bytes 0 to 6";
+
+BA_DEF_  "BusType" STRING ;
+BA_DEF_ BO_  "GenMsgCycleTime" INT 0 65535;
+BA_DEF_DEF_  "BusType" "CAN";
+BA_DEF_DEF_  "GenMsgCycleTime" 0;
+BA_ "BusType" "CAN";
+BA_ "GenMsgCycleTime" BO_ 192 20;
+BA_ "GenMsgCycleTime" BO_ 784 20;
+BA_ "GenMsgCycleTime" BO_ 785 100;
+
+VAL_ 192 EngineSpeed 65535 "Invalid" ;
+VAL_ 192 VehicleSpeed 65535 "Invalid" ;
+VAL_ 192 CoolantTemp 255 "Invalid" ;
+VAL_ 784 VehicleSpeed 65535 "Invalid" ;
+VAL_ 784 EngineSpeed 65535 "Invalid" ;
+VAL_ 784 CoolantTemp 255 "Invalid" ;
+VAL_ 785 TurnRequest 3 "Hazard" 2 "Right" 1 "Left" 0 "Off" ;
+VAL_ 785 CoreMode 3 "FAULT" 2 "DEGRADED" 1 "RUN" 0 "INIT" ;
+
